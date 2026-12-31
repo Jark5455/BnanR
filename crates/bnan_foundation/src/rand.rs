@@ -37,26 +37,19 @@ fn seed_rand() -> Rand {
 }
 
 #[cfg(windows)]
-fn seed_rand() -> Rand {
-    use libc::BCryptGenRandom;
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, size: u32, flags: u32) -> i32;
+}
 
-    use std::ptr::null_mut;
-    use libc::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG, NTSTATUS};
+#[cfg(windows)]
+fn seed_rand() -> Rand {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x2;
 
     let mut seed = [0u64; 4];
-    let cb_buffer = (std::mem::size_of::<u64>() * 4) as u32;
-
-    unsafe {
-        let status: NTSTATUS = BCryptGenRandom(
-            null_mut(),
-            seed.as_mut_ptr() as *mut u8,
-            cb_buffer,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        );
-
-        if status != 0 {
-            panic!("BCryptGenRandom failed with status: 0x{:X}", status);
-        }
+    let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), seed.as_mut_ptr().cast(), size_of_val(&seed) as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status != 0 {
+        panic!("BCryptGenRandom failed with status: 0x{status:X}");
     }
 
     Rand(seed)
