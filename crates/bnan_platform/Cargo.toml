@@ -14,6 +14,7 @@ vk-mem.workspace = true
 [features]
 default = ["vulkan"]
 vulkan = []
+bundled-sdl3 = ["sdl3/build-from-source-static"]
 
 [dev-dependencies]
 shaderc.workspace = true

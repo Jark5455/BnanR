@@ -8,8 +8,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CFLAGS: "-Wno-error=implicit-function-declaration"
-  CXXFLAGS: "-Wno-error=implicit-function-declaration"
 
 jobs:
   build:
@@ -25,14 +23,19 @@ jobs:
 
       - name: Install build tools (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config python3 \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdecor-0-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libdbus-1-dev libudev-dev
 
       - name: Setup build tools (Windows)
         if: matrix.os == 'windows-latest'
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Build
-        run: cargo build --verbose
+        run: cargo build --verbose --features bundled-sdl3
 
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo test --verbose --features bundled-sdl3

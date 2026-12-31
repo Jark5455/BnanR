@@ -29,6 +29,8 @@ cargo bench --bench math_bench -- 'Vec3 Dot'      # single bench filter
 cargo run -p bnan_pkg -- <subcommand> ...
 ```
 
+Local builds link the system SDL3. CI passes `--features bundled-sdl3`, which builds SDL3 from source and links it statically. Test workflow changes with `act` (Ubuntu job only).
+
 ### build.rs (`build/main.rs`)
 
 Runs on every parent build:
