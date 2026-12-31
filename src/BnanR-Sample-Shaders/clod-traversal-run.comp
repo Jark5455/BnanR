@@ -1,0 +1,230 @@
+// Persistent compute kernel walking the LOD-DAG (after NVIDIA vk_lod_clusters,
+// Apache 2.0). A task is an inner node (descend) or a leaf group (emit clusters);
+// a cluster renders iff its group passed the LOD metric and its generating group
+// did not (one LOD wins per region).
+
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#include "clod_shaderio.glsl"
+#include "clod_culling.glsl"
+#include "clod_traversal.glsl"
+
+#define ORIGINAL_MESH_GROUP 0xFFFFFFFFu
+
+layout(local_size_x = WG_TRAVERSAL_RUN) in;
+
+layout(scalar, set = 0, binding = BND_FRAME_UBO) uniform FrameUboBlock {
+    FrameUbo view;
+};
+layout(scalar, set = 0, binding = BND_GEOMETRIES_SSBO) readonly buffer GeoSsbo {
+    Geometry geometries[];
+};
+layout(scalar, set = 0, binding = BND_INSTANCES_SSBO) readonly buffer InstSsbo {
+    RenderInstance instances[];
+};
+layout(scalar, set = 0, binding = BND_BUILDING_SSBO) coherent buffer BuildSsbo {
+    SceneBuilding build_rw;
+};
+// Packed group layout (host packer): [Group hdr 32B][cluster hdrs][gen_groups u32]
+// [cluster_bboxes AABBox, 16B-aligned][vertex/index payloads]. Cluster vertices/
+// indices are byte offsets relative to that cluster's header.
+uint align_up_u(uint x, uint a) {
+    return (x + a - 1u) & ~(a - 1u);
+}
+
+uint64_t cluster_address_in_group(uint64_t group_addr, uint cluster_count, uint cluster_idx) {
+    return group_addr + uint64_t(GROUP_HEADER_SIZE + cluster_idx * CLUSTER_HEADER_SIZE);
+}
+
+uint generating_group_index_at(uint64_t group_addr, uint cluster_count, uint cluster_idx) {
+    uint off = GROUP_HEADER_SIZE + cluster_count * CLUSTER_HEADER_SIZE + cluster_idx * 4u;
+    return U32sRO(group_addr + uint64_t(off)).d[0];
+}
+
+AABBox cluster_bbox_at(uint64_t group_addr, uint cluster_count, uint cluster_idx) {
+    uint after_clusters = GROUP_HEADER_SIZE + cluster_count * CLUSTER_HEADER_SIZE;
+    uint after_genidx   = after_clusters + cluster_count * 4u;
+    uint bbox_arr_start = align_up_u(after_genidx, 16u);
+    return BBoxesBuf(group_addr + uint64_t(bbox_arr_start)).d[cluster_idx];
+}
+
+// Empty-slot sentinel (host 0xFF-fills the queue). A slot reading this means the
+// writer bumped its counter but hasn't stored yet — reader must spin, not treat
+// it as work or termination.
+#define EMPTY_SLOT_U64 (~uint64_t(0))
+
+// Atomic load/store, not plain coherent accesses: some drivers cache a plain load of a
+// buffer-reference slot, so a spinning reader never sees the write (as vk_lod_clusters does).
+uint64_t fetch_traversal_slot(uint slot) {
+    return atomicLoad(U64sCohVol(build_rw.traversal_node_infos).d[slot], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+}
+void write_traversal_slot(uint64_t base, uint slot, uint64_t val) {
+    atomicStore(U64sCohVol(base).d[slot], val, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+    memoryBarrierBuffer();
+}
+
+void emit_cluster(uint instance_id, uint group_index, uint cluster_idx) {
+    ClusterInfo c;
+    c.instance_id          = instance_id;
+    c.packed_group_and_idx = pack_group_and_idx(group_index, cluster_idx);
+    uint slot = atomicAdd(build_rw.render_cluster_counter, 1u);
+    if (slot < build_rw.max_render_clusters) {
+        ClusterInfosRW(build_rw.render_cluster_infos).d[slot] = c;
+    }
+}
+
+// Logs a wanted (geometry, group) for the host streamer; overflow dropped.
+void emit_load_request(uint geometry_id, uint group_id) {
+    uint slot = atomicAdd(build_rw.streaming_load_request_counter, 1u);
+    if (slot < build_rw.max_streaming_load_requests) {
+        StreamingLoadRequest r;
+        r.geometry_id = geometry_id;
+        r.group_id    = group_id;
+        StreamingLoadRequestsRW(build_rw.streaming_load_requests_ref).d[slot] = r;
+    }
+}
+
+void enqueue_node(uint instance_id, uint packed_node) {
+    // Bump task_counter BEFORE the write
+    // head: otherwise a reader could see an empty slot with task_counter==0 and
+    // terminate early, dropping this node's whole subtree.
+    TraversalInfo ti;
+    ti.instance_id = instance_id;
+    ti.packed_node = packed_node;
+    uint64_t packed = pack_traversal(ti);
+
+    atomicAdd(build_rw.traversal_task_counter, 1);
+    uint slot = atomicAdd(build_rw.traversal_info_write_counter, 1u);
+    if (slot < build_rw.max_traversal_infos) {
+        write_traversal_slot(build_rw.traversal_node_infos, slot, packed);
+    } else {
+        atomicAdd(build_rw.traversal_task_counter, -1);
+    }
+}
+
+// ---- inner-node descent ----
+void process_inner_node(uint instance_id, mat4 inst_to_eye, float uscale,
+                        Geometry geo, uint packed)
+{
+    uint child_offset = node_inner_child_offset(packed);
+    uint child_count  = node_inner_child_count(packed);
+
+    NodesBuf nodes = NodesBuf(geo.nodes_ro_ref);
+
+    // Descend a child only if its metric demands more detail. Required for the
+    // gen-group test in process_leaf_group to be correct — without it every LOD's
+    // leaves get visited and multiple LODs z-fight.
+    BBoxesBuf bboxes = BBoxesBuf(geo.nodes_bboxes_ro_ref);
+    mat4 world = instances[instance_id].world_matrix;
+
+    for (uint ci = 0u; ci < child_count; ci++) {
+        Node child = nodes.d[child_offset + ci];
+        bool traverse = test_for_traversal(inst_to_eye, uscale, child.traversal_metric,
+                                           build_rw.error_over_distance_threshold, 0.001);
+        if (traverse) {
+            // Cull the child subtree vs the (frozen-aware) traversal_view_proj.
+            AABBox box = bboxes.d[child_offset + ci];
+            if (!frustum_visible(build_rw.traversal_view_proj, box.low, box.high, world)) {
+                continue;
+            }
+            enqueue_node(instance_id, child.packed);
+        }
+    }
+}
+
+// ---- leaf-group cluster emission ----
+void process_leaf_group(uint instance_id, mat4 inst_to_eye, float uscale,
+                        Geometry geo, uint packed)
+{
+    uint group_index = node_leaf_group_index(packed);
+    uint geometry_id = instances[instance_id].geometry_id;
+
+    // Resolve the group's GPU address. Sentinel = not resident: log a load
+    // request and bail (coarser LODs cover the region until it streams in).
+    uint64_t group_addr = ClusterAddrsBuf(geo.streaming_group_addresses_rw_ref).d[group_index];
+    if (group_addr == 0 || group_addr >= STREAMING_INVALID_ADDRESS_START) {
+        emit_load_request(geometry_id, group_index);
+        return;
+    }
+
+    emit_load_request(geometry_id, group_index);
+
+    Group group        = GroupHeader(group_addr).d;
+    uint  cluster_cnt  = uint(group.cluster_count);
+
+    // LOD-DAG cut: render a cluster iff its generating (one-LOD-finer) group is
+    // NOT coarse enough.
+    for (uint c = 0u; c < cluster_cnt; c++) {
+        uint gen_idx = generating_group_index_at(group_addr, cluster_cnt, c);
+
+        bool render;
+        if (gen_idx == ORIGINAL_MESH_GROUP) {
+            // No finer group exists; this cluster is the highest detail.
+            render = true;
+        } else {
+            uint64_t gen_addr = ClusterAddrsBuf(geo.streaming_group_addresses_rw_ref).d[gen_idx];
+            if (gen_addr == 0 || gen_addr >= STREAMING_INVALID_ADDRESS_START) {
+                // Generating group not resident: request it, render this cluster
+                // as finest meanwhile so the region isn't blank.
+                emit_load_request(geometry_id, gen_idx);
+                render = true;
+            } else {
+                Group gen = GroupHeader(gen_addr).d;
+                // Render iff generating group is NOT coarse enough.
+                render = !test_for_traversal(inst_to_eye, uscale, gen.traversal_metric,
+                                             build_rw.error_over_distance_threshold,
+                                             0.001);
+            }
+        }
+
+        if (render) {
+            // Per-cluster frustum cull.
+            AABBox cbox = cluster_bbox_at(group_addr, cluster_cnt, c);
+            mat4 cworld = instances[instance_id].world_matrix;
+            if (!frustum_visible(build_rw.traversal_view_proj, cbox.low, cbox.high, cworld)) {
+                continue;
+            }
+            emit_cluster(instance_id, group_index, c);
+        }
+    }
+}
+
+// ---- main consumer loop ----
+void main() {
+    // Persistent threads: hold one slot until it has a real task, then process
+    // and release. Empty slot = read raced ahead of write, spin. Terminate when
+    // the slot index runs past the queue or the active task counter hits zero.
+    uint slot = atomicAdd(build_rw.traversal_info_read_counter, 1u);
+    if (slot >= build_rw.max_traversal_infos) return;
+
+    while (true) {
+        memoryBarrierBuffer();
+        uint64_t raw = fetch_traversal_slot(slot);
+        if (raw == EMPTY_SLOT_U64) {
+            // Slot empty (writer hasn't deposited). If the task counter has
+            // drained too, no work will ever land here.
+            memoryBarrierBuffer();
+            if (atomicLoad(build_rw.traversal_task_counter, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire) <= 0) return;
+            continue;
+        }
+
+        // Real task: each reader owns a unique slot via the read_counter atomic.
+        TraversalInfo ti = unpack_traversal(raw);
+        Geometry geo = geometries[instances[ti.instance_id].geometry_id];
+        mat4  wm     = instances[ti.instance_id].world_matrix;
+        mat4  ie     = build_rw.traversal_view_matrix * wm;
+        float us     = ts_uniform_scale(wm);
+
+        if (node_is_group(ti.packed_node)) {
+            process_leaf_group(ti.instance_id, ie, us, geo, ti.packed_node);
+        } else {
+            process_inner_node(ti.instance_id, ie, us, geo, ti.packed_node);
+        }
+
+        atomicAdd(build_rw.traversal_task_counter, -1);
+
+        // Release this slot and grab the next one.
+        slot = atomicAdd(build_rw.traversal_info_read_counter, 1u);
+        if (slot >= build_rw.max_traversal_infos) return;
+    }
+}

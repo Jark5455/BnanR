@@ -1,0 +1,22 @@
+[package]
+name = "bnan_resource"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bnan_foundation.workspace = true
+anyhow.workspace = true
+ash.workspace = true
+bincode.workspace = true
+cgmath.workspace = true
+compio.workspace = true
+lz4.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+sha256.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+compio = { workspace = true, features = ["polling", "io-uring"] }
+libc.workspace = true

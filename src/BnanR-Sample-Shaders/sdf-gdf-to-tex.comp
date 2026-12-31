@@ -1,0 +1,36 @@
+// GDF scratch buffer -> clipmap level texture. The JFA build writes a region of the field into the
+// orderable-uint `GdfU32` buffer (atomics); this unflips each voxel to a real distance and stores
+// the ones inside the write box into the level's R16F 3D image at their TOROIDAL texel
+// (absolute cell mod tex_dim), so a moving level only re-uploads the cells that came into view.
+
+#version 460
+#include "sdf_gdf.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, r16f) uniform writeonly image3D gdf_out;
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t gdf_addr;
+    uvec3    dims;          // region size in cells
+    uint     total;
+    ivec3    region_min;    // absolute cell of region cell (0,0,0)
+    uint     tex_dim;
+    ivec3    write_min;     // absolute cells, inclusive
+    uint     _pad0;
+    ivec3    write_max;     // absolute cells, exclusive
+} push;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= push.total) return;
+
+    // Decode linear (x-fastest) index -> region cell; matches gdf_index(c,dims) == i.
+    uvec3 c = uvec3(i % push.dims.x, (i / push.dims.x) % push.dims.y, i / (push.dims.x * push.dims.y));
+    ivec3 a = push.region_min + ivec3(c);
+    if (any(lessThan(a, push.write_min)) || any(greaterThanEqual(a, push.write_max))) return;
+
+    float d = sdf_float_unflip(GdfU32(push.gdf_addr).d[i]);
+    ivec3 texel = ((a % int(push.tex_dim)) + int(push.tex_dim)) % int(push.tex_dim);
+    imageStore(gdf_out, texel, vec4(d, 0.0, 0.0, 0.0));
+}

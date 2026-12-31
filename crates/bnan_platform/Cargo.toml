@@ -1,0 +1,19 @@
+[package]
+name = "bnan_platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bnan_foundation.workspace = true
+anyhow.workspace = true
+ash.workspace = true
+bitflags.workspace = true
+sdl3.workspace = true
+vk-mem.workspace = true
+
+[features]
+default = ["vulkan"]
+vulkan = []
+
+[dev-dependencies]
+shaderc.workspace = true

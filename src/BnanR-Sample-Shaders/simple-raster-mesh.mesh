@@ -2,31 +2,52 @@
 #extension GL_EXT_mesh_shader : require
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference : require
 
 layout(local_size_x = 124, local_size_y = 1, local_size_z = 1) in;
 layout(triangles, max_vertices = 64, max_primitives = 124) out;
 
-layout(location = 0) out vec4 v_color[];
+layout(location = 0) out vec3 v_world[];
+layout(location = 1) out vec3 v_normal[];
+layout(location = 2) out vec2 v_uv[];
 
-struct Vertex {
-    vec3 normal;
-    vec3 tangent;
-    vec2 uv;
+// ========================
+// Cluster data layout — matches clod_shaderio.rs blob format
+// Each cluster header is 12 bytes.
+// Cluster.vertices / .indices are byte offsets relative to cluster header.
+// ========================
+
+struct Cluster {
+    uint8_t triangle_count;
+    uint8_t vertex_count;
+    uint8_t lod_level;
+    uint8_t group_child_index;
+    uint vertices;  // byte offset from this cluster header to vertex data
+    uint indices;   // byte offset from this cluster header to index data
 };
 
-struct MeshletData {
-    uint position_offset;
-    uint vertex_offset;
-    uint vertex_count;
-    uint triangle_offset;
-    uint triangle_count;
-    vec3 bound_center;
-    float bound_radius;
+// Buffer references for reading cluster data from device address
+layout(buffer_reference, scalar) readonly buffer ClusterRef {
+    Cluster cluster;
 };
 
+layout(buffer_reference, scalar) readonly buffer PositionBuffer {
+    float data[];
+};
+
+layout(buffer_reference, scalar) readonly buffer IndexBuffer {
+    uint8_t indices[];
+};
+
+const uint MAX_EMITTED_CLUSTERS = 124;
+
+// Task payload from task shader
 struct TaskPayload {
-    uint meshletIndices[32];
+    uint64_t clusterAddresses[MAX_EMITTED_CLUSTERS];
+    uint clusterCount;
 };
 taskPayloadSharedEXT TaskPayload payload;
 
@@ -35,46 +56,75 @@ layout(set = 0, binding = 0) uniform UBO {
     mat4 view;
     mat4 invView;
     vec4 frustumPlanes[6];
+    vec4 light_dir;
+    vec4 light_color;
 } ubo;
 
-layout(scalar, set = 0, binding = 1) readonly buffer GlobalPosition {
-    vec3 positions[];
-} global_position;
-
-layout(scalar, set = 0, binding = 2) readonly buffer GlobalVertex {
-    Vertex vertices[];
-} global_vertex;
-
-layout(scalar, set = 0, binding = 3) readonly buffer GlobalIndex {
-    uint8_t indices[];
-} global_index;
-
-layout(scalar, set = 0, binding = 4) readonly buffer GlobalMeshletData {
-    MeshletData data[];
-} global_meshlet_data;
+layout(push_constant) uniform Push {
+    mat4 model;
+    uint geometry_index;
+    uint diffuse_idx;
+    uint normal_idx;
+    uint metal_idx;
+    uint rough_idx;
+    uint _padding[2];
+} push;
 
 void main() {
-    uint meshlet_id = payload.meshletIndices[gl_WorkGroupID.x];
-    MeshletData m = global_meshlet_data.data[meshlet_id];
-    SetMeshOutputsEXT(m.vertex_count, m.triangle_count);
-
-    uint lane_id = gl_LocalInvocationID.x;
-
-    if (lane_id < m.vertex_count) {
-        uint global_vertex_id = (m.position_offset / 12) + lane_id;
-        vec3 pos = global_position.positions[global_vertex_id];
-
-        gl_MeshVerticesEXT[lane_id].gl_Position = ubo.projection * ubo.view * vec4(pos, 1.0);
-        v_color[lane_id] = vec4(1.0, 1.0, 1.0, 1.0);
+    uint clusterIdx = gl_WorkGroupID.x;
+    if (clusterIdx >= payload.clusterCount) {
+        SetMeshOutputsEXT(0, 0);
+        return;
     }
 
-    if (lane_id < m.triangle_count) {
-        uint global_index_offset = m.triangle_offset + (lane_id * 3);
+    uint64_t clusterAddr = payload.clusterAddresses[clusterIdx];
+    ClusterRef clusterRef = ClusterRef(clusterAddr);
+    Cluster c = clusterRef.cluster;
 
-        uint i0 = uint(global_index.indices[global_index_offset + 0]);
-        uint i1 = uint(global_index.indices[global_index_offset + 1]);
-        uint i2 = uint(global_index.indices[global_index_offset + 2]);
+    uint vertCount = uint(c.vertex_count);
+    uint triCount = uint(c.triangle_count);
 
-        gl_PrimitiveTriangleIndicesEXT[lane_id] = uvec3(i0, i1, i2);
+    SetMeshOutputsEXT(vertCount, triCount);
+
+    // Vertex data layout (per NVIDIA convention):
+    // At offset c.vertices from cluster header:
+    //   positions: vertCount * vec3 (12 bytes each)
+    //   normals:   vertCount * vec3 (12 bytes each)
+    //   uvs:       vertCount * vec2 (8 bytes each)
+
+    uint64_t posAddr = clusterAddr + uint64_t(c.vertices);
+    uint64_t normalsAddr = posAddr + uint64_t(vertCount * 12);
+    uint64_t uvsAddr = normalsAddr + uint64_t(vertCount * 12);
+
+    PositionBuffer posBuf = PositionBuffer(posAddr);
+    PositionBuffer normBuf = PositionBuffer(normalsAddr);
+    PositionBuffer uvBuf = PositionBuffer(uvsAddr);
+
+    // Index data is at c.indices byte offset from cluster header
+    uint64_t idxAddr = clusterAddr + uint64_t(c.indices);
+    IndexBuffer idxBuf = IndexBuffer(idxAddr);
+
+    uint lane = gl_LocalInvocationID.x;
+
+    // Process vertices (each lane handles one vertex)
+    if (lane < vertCount) {
+        vec3 pos = vec3(posBuf.data[lane * 3], posBuf.data[lane * 3 + 1], posBuf.data[lane * 3 + 2]);
+        vec4 world = push.model * vec4(pos, 1.0);
+
+        gl_MeshVerticesEXT[lane].gl_Position = ubo.projection * ubo.view * world;
+
+        v_world[lane] = world.xyz;
+        v_normal[lane] = vec3(normBuf.data[lane * 3], normBuf.data[lane * 3 + 1], normBuf.data[lane * 3 + 2]);
+        v_uv[lane] = vec2(uvBuf.data[lane * 2], uvBuf.data[lane * 2 + 1]);
+    }
+
+    // Process triangles (each lane handles one triangle)
+    if (lane < triCount) {
+        uint baseIdx = lane * 3;
+        uint i0 = uint(idxBuf.indices[baseIdx + 0]);
+        uint i1 = uint(idxBuf.indices[baseIdx + 1]);
+        uint i2 = uint(idxBuf.indices[baseIdx + 2]);
+
+        gl_PrimitiveTriangleIndicesEXT[lane] = uvec3(i0, i1, i2);
     }
 }

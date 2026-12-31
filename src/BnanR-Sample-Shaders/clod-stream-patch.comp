@@ -1,0 +1,31 @@
+// CLOD streaming scene patch (vk_lod_clusters stream_update_scene parity). Publishes each newly-resident
+// group's BDA into the per-geometry `streaming_group_addresses` table ON THE GPU (compute), from a
+// per-FIF patch list the host fills. Replaces the host-side vkCmdUpdateBuffer that raced across
+// frames-in-flight (WAW/WAR on the shared table -> torn group pointers -> LOD collapse). Table writes
+// are now COMPUTE, ordered against the traversal read by a (table-scoped) compute barrier. One thread =
+// one patch (a load publishes the group BDA; an evict writes the invalid sentinel).
+
+#version 460
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_scalar_block_layout : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 64) in;
+
+struct Patch { uint64_t table_addr; uint64_t value; uint slot; uint _pad; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer PatchList { Patch d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer          AddrTable { uint64_t d[]; };
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t patches_addr;
+    uint      count;
+    uint      _pad;
+} push;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= push.count) return;
+    Patch p = PatchList(push.patches_addr).d[i];
+    AddrTable(p.table_addr).d[p.slot] = p.value;   // publish (load) or invalidate (evict) the group BDA
+}

@@ -1,0 +1,59 @@
+// Visibility-buffer cull (DOOM: Dark Ages style). Three ops over one kernel,
+// selected by push.op; all reach the SceneBuilding SSBO via BDA (push.build_addr),
+// no clod descriptor set needed (only the vis buffer at set 0 binding 0).
+//
+//   MARK     (1 thread / vis-buffer texel): atomicOr the cluster's visibility bit.
+//   COMPACT  (1 thread / candidate cluster): scatter set bits into visible_list.
+//   FINALIZE (1 thread): write indirect_draw_visible from visible_cluster_counter.
+
+#version 460
+#include "clod_shaderio.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform usampler2D vis_buffer;
+
+layout(push_constant) uniform Push {
+    uint64_t build_addr;
+    uint     op;
+    uint     _pad;
+} push;
+
+#define OP_MARK     0u
+#define OP_COMPACT  1u
+#define OP_FINALIZE 2u
+
+void main() {
+    SceneBuildingRef b = SceneBuildingRef(push.build_addr);
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (push.op == OP_MARK) {
+        ivec2 sz = textureSize(vis_buffer, 0);
+        uint total = uint(sz.x) * uint(sz.y);
+        if (gid >= total) return;
+        ivec2 p = ivec2(int(gid % uint(sz.x)), int(gid / uint(sz.x)));
+        uint packed = texelFetch(vis_buffer, p, 0).y;
+        if (packed == 0u) return;                 // empty texel
+        uint cluster_index = (packed >> 8u) - 1u; // undo +1 bias
+        U32sCoh mask = U32sCoh(b.d.cluster_visible_mask);
+        atomicOr(mask.d[cluster_index >> 5u], 1u << (cluster_index & 31u));
+
+    } else if (push.op == OP_COMPACT) {
+        uint n = b.d.num_rendered_clusters;
+        if (gid >= n) return;
+        U32sCoh mask = U32sCoh(b.d.cluster_visible_mask);
+        uint word = mask.d[gid >> 5u];
+        if ((word & (1u << (gid & 31u))) == 0u) return;
+        uint slot = atomicAdd(b.d.visible_cluster_counter, 1u);
+        if (slot < b.d.max_render_clusters) {
+            U32sRW(b.d.visible_cluster_infos).d[slot] = gid;
+        }
+
+    } else { // OP_FINALIZE
+        if (gid != 0u) return;
+        uint n = min(b.d.visible_cluster_counter, b.d.max_render_clusters);
+        b.d.indirect_draw_visible.x = n;
+        b.d.indirect_draw_visible.y = 1u;
+        b.d.indirect_draw_visible.z = 1u;
+    }
+}

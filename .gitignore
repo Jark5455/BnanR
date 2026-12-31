@@ -1,1 +1,4 @@
+/.idea
 /target
+/bnan_derive/target
+/bnan_pkg/target

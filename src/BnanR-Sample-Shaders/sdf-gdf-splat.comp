@@ -1,0 +1,195 @@
+#version 460
+// Splat the static (instance × coarsest-group) SDF job list into the global gdf.
+//
+// One thread per job. Each job names an instance and one of its geometry's coarsest-LOD SDF
+// groups (seeded permanently resident). The thread walks that group's baked f16 voxels and, for
+// every voxel near the surface (|d| <= band), scatters its signed distance into the gdf cell
+// it lands in via atomicMin (orderable-uint encoding). Only the thin surface band is written —
+// the jump-flood pass propagates it into a full distance field, so we don't iterate (and stall on)
+// the huge gdf AABB of a coarse cluster.
+//
+// This is DECOUPLED from the rasterizer: residency is static (seeded coarse SDFs), and the job
+// list is built once on the host (clod_system) — what's splatted never depends on what LOD the
+// mesh shader draws this frame.
+
+#extension GL_EXT_shader_atomic_int64 : require
+#include "clod_shaderio.glsl"
+#include "sdf_gdf.glsl"
+
+layout(local_size_x = 64) in;
+
+// We store UNSIGNED distance-to-nearest-surface, not signed. Cone AO only traces OPEN space and
+// only needs "how far is the nearest surface" — it never samples interiors. Signed values are
+// actively harmful here: the coarsest-LOD SDF is a bloated approximation whose surface bulges past
+// the real geometry, so open-air cells near a surface read NEGATIVE ("inside" the fat coarse hull);
+// signed atomicMin keeps those negatives and collapses the whole field to occluded (all-black).
+// abs() removes the sign, so overlapping coarse volumes compose into a clean min-distance field.
+// Only the near-surface band (d <= SPLAT_BAND) is splatted; JFA fills the rest from these seeds.
+// Band scales with the cascade's voxel size (4 voxels): 1m on the fine cascade, 4m on the coarse.
+#define SPLAT_BAND (4.0 * pc.gdf_voxel)
+#define SPLAT_BLOCK int(pc.block)
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RenderInstancesRO {
+    RenderInstance d[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer SplatJobsRO {
+    uvec2 d[];   // (instance_id, group_index)
+};
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t gdf_addr;
+    uint64_t jobs_addr;
+    uint64_t instances_addr;
+    uint64_t sdf_tables_addr;   // u64[geometry] -> per-group SDF address table
+    uint64_t seed_addr;         // vector-JFA seed buffer (u64/cell: surface pos + dist key)
+    vec3     gdf_origin;
+    float    gdf_voxel;
+    uvec3    dims;
+    uint     job_count;
+    uint     job_base;          // first job of this chunk (rebuild is time-sliced)
+    uint     block;             // cells per block axis for band pruning (1 = no pruning)
+} pc;
+
+void main() {
+    // One WORKGROUP per job; the 64 lanes cooperatively stride the group's baked voxels. A single
+    // thread scanning a whole 48^3 grid serially is what tanked perf — striding splits it ~64x and
+    // only the thin surface band pays the matrix-transform + atomicMin.
+    uint jid = pc.job_base + gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (jid >= pc.job_count) return;
+
+    uvec2 job = SplatJobsRO(pc.jobs_addr).d[jid];
+    uint instance_id = job.x;
+    uint group_index = job.y;
+
+    RenderInstance inst = RenderInstancesRO(pc.instances_addr).d[instance_id];
+    mat4 world = inst.world_matrix;
+    uint geometry_id = inst.geometry_id;
+
+    uint64_t table_addr = AddrTable(pc.sdf_tables_addr).d[geometry_id];
+    uint64_t blob = AddrTable(table_addr).d[group_index];
+    if (blob == 0ul || blob >= STREAMING_INVALID_ADDRESS_START) return;
+
+    uint desc_count  = SdfBlobHeader(blob).d[0];
+    uint voxel_count = SdfBlobHeader(blob).d[1];
+    if (desc_count == 0u) return;
+    desc_count = min(desc_count, 4096u);   // sanity clamp vs. a corrupt header -> no desc OOB
+
+    float inst_scale = ts_uniform_scale(world);
+    mat4 inv_world = inverse(world);
+
+    SdfDescs descs = SdfDescs(blob + 8ul);
+    uint64_t voxel_base = blob + 8ul + uint64_t(desc_count) * 64ul;
+    SdfVoxels voxels = SdfVoxels(voxel_base);
+    GdfU32 gdf = GdfU32(pc.gdf_addr);
+
+    // Pick the scale bucket nearest this instance's world scale (log space).
+    float best_scale = descs.d[0].scale;
+    float best_dist = abs(log2(max(best_scale, 1e-6) / max(inst_scale, 1e-6)));
+    for (uint i = 1u; i < desc_count; ++i) {
+        float s = descs.d[i].scale;
+        float dd = abs(log2(max(s, 1e-6) / max(inst_scale, 1e-6)));
+        if (dd < best_dist) { best_dist = dd; best_scale = s; }
+    }
+
+    // gl_WorkGroupID.z strides this job's descs: a big coarse group carries many bricks, and walking
+    // them all in one workgroup made that group the tail of every splat dispatch.
+    for (uint di = gl_WorkGroupID.z; di < desc_count; di += gl_NumWorkGroups.z) {
+        ClusterSdfDesc d = descs.d[di];
+        if (d.scale != best_scale) continue;
+
+        // CELL-FILL (gather): iterate the gdf cells inside this baked volume's world AABB and
+        // trilinear-sample the SDF into each. This makes a DENSE, smooth band (unlike scattering
+        // only surface voxels, which leaves gaps -> JFA Voronoi facets = spotty AO). The volume
+        // AABB is the surface band itself (the baker sizes it a few voxels past the surface), so
+        // the iterated region is bounded; the 64 lanes stride it cooperatively.
+        vec3 lo_local = d.origin;
+        vec3 hi_local = d.origin + vec3(d.dims - 1u) * d.voxel_size;
+
+        vec3 wmin = vec3(1e30);
+        vec3 wmax = vec3(-1e30);
+        for (int k = 0; k < 8; ++k) {
+            vec3 corner = mix(lo_local, hi_local, vec3((k & 1), (k >> 1) & 1, (k >> 2) & 1));
+            vec3 wp = (world * vec4(corner, 1.0)).xyz;
+            wmin = min(wmin, wp);
+            wmax = max(wmax, wp);
+        }
+
+        ivec3 cmin_raw = ivec3(floor((wmin - pc.gdf_origin) / pc.gdf_voxel));
+        ivec3 cmax_raw = ivec3(ceil ((wmax - pc.gdf_origin) / pc.gdf_voxel));
+        if (any(greaterThan(cmin_raw, ivec3(pc.dims) - 1)) || any(lessThan(cmax_raw, ivec3(0)))) continue;  // misses the region
+        ivec3 cmin = clamp(ivec3(floor((wmin - pc.gdf_origin) / pc.gdf_voxel)), ivec3(0), ivec3(pc.dims) - 1);
+        ivec3 cmax = clamp(ivec3(ceil ((wmax - pc.gdf_origin) / pc.gdf_voxel)), ivec3(0), ivec3(pc.dims) - 1);
+        ivec3 span = cmax - cmin + ivec3(1);
+        // NO span cap: cmin/cmax are already clamped to [0, dims-1], so span <= dims. A wall-sized
+        // desc legitimately spans most of the field (a Cornell wall is ~275 cells across at voxel
+        // 2); the old `span > 96 -> continue` dropped EVERY large flat surface, leaving the field
+        // with only small geometry and a near-empty interior (no shadows, no indirect bounce).
+        // The loop is cooperative (64 lanes x gl_NumWorkGroups.y slices) and runs once at build.
+        uint sx = uint(span.x), sy = uint(span.y);
+        uint total = uint(span.x * span.y * span.z);
+        // gl_WorkGroupID.y slices this desc's cell range across several workgroups.
+        // One workgroup per job starves the GPU — a single 64-thread group serially crawling a
+        // huge coarse volume (up to ~880k cells) while the rest of the chip idles was the 50ms
+        // rebuild-frame stutter.
+        // Lanes take SPLAT_BLOCK^3 blocks of cells. One sample at the block centre bounds every cell
+        // in it (a distance field changes by at most ~1 per unit; 2x slack covers trilinear), so a
+        // block far outside the band is skipped after one sample instead of SPLAT_BLOCK^3.
+        uint stride = 64u * gl_NumWorkGroups.y;
+        ivec3 bspan = (span + SPLAT_BLOCK - 1) / SPLAT_BLOCK;
+        uint bsx = uint(bspan.x), bsy = uint(bspan.y);
+        uint btotal = uint(bspan.x * bspan.y * bspan.z);
+        float skip_dist = SPLAT_BAND + 2.0 * (0.866 * float(SPLAT_BLOCK - 1) * pc.gdf_voxel);
+        for (uint bi = lane + 64u * gl_WorkGroupID.y; bi < btotal; bi += stride) {
+            ivec3 b0 = cmin + SPLAT_BLOCK * ivec3(int(bi % bsx), int((bi / bsx) % bsy), int(bi / (bsx * bsy)));
+            vec3 centre_local = (inv_world * vec4(pc.gdf_origin + (vec3(b0) + 0.5 * float(SPLAT_BLOCK - 1)) * pc.gdf_voxel, 1.0)).xyz;
+            // Only prune on a centre inside the baked volume (outside it the sample is meaningless).
+            if (SPLAT_BLOCK > 1 && all(greaterThanEqual(centre_local, lo_local)) && all(lessThanEqual(centre_local, hi_local)) &&
+                abs(sdf_sample_local(voxels, d, centre_local, voxel_count) * inst_scale) > skip_dist) continue;
+            ivec3 b1 = min(b0 + SPLAT_BLOCK, cmax + 1);
+        for (int z = b0.z; z < b1.z; ++z)
+        for (int y = b0.y; y < b1.y; ++y)
+        for (int x = b0.x; x < b1.x; ++x) {
+
+            vec3 world_p = pc.gdf_origin + vec3(x, y, z) * pc.gdf_voxel;
+            vec3 local_p = (inv_world * vec4(world_p, 1.0)).xyz;
+            // Only inside the baked volume -> exact trilinear distance; outside stays GDF_FAR (JFA).
+            if (!(all(greaterThanEqual(local_p, lo_local - 0.001)) &&
+                  all(lessThanEqual   (local_p, hi_local + 0.001)))) continue;
+
+            // UNSIGNED distance to this cluster's surface. abs() so a bloated coarse hull can't
+            // write spurious negatives into open-air cells (-> all-black collapse). Only the
+            // near-surface band is a valid seed; far cells stay GDF_FAR for JFA to fill.
+            float ud = abs(sdf_sample_local(voxels, d, local_p, voxel_count) * inst_scale);
+            if (ud > SPLAT_BAND) continue;
+            uint cell_index = gdf_index(uvec3(x, y, z), pc.dims);
+            atomicMin(gdf.d[cell_index], sdf_float_flip(ud));
+
+            // Vector-JFA seed: store the SUB-VOXEL surface point so JFA distances aren't snapped to
+            // the cell lattice (that snapping is the streak source). Recover the surface normal from
+            // the SIGNED field gradient (central difference in world space; the unsigned field has
+            // no usable gradient at the zero crossing), then surface = world_p - signed_d * normal.
+            float h  = pc.gdf_voxel;
+            float sd = sdf_sample_local_signed(voxels, d, local_p, voxel_count) * inst_scale;
+            vec3  gx = vec3(
+                sdf_sample_local_signed(voxels, d, (inv_world * vec4(world_p + vec3(h,0,0), 1.0)).xyz, voxel_count)
+              - sdf_sample_local_signed(voxels, d, (inv_world * vec4(world_p - vec3(h,0,0), 1.0)).xyz, voxel_count),
+                sdf_sample_local_signed(voxels, d, (inv_world * vec4(world_p + vec3(0,h,0), 1.0)).xyz, voxel_count)
+              - sdf_sample_local_signed(voxels, d, (inv_world * vec4(world_p - vec3(0,h,0), 1.0)).xyz, voxel_count),
+                sdf_sample_local_signed(voxels, d, (inv_world * vec4(world_p + vec3(0,0,h), 1.0)).xyz, voxel_count)
+              - sdf_sample_local_signed(voxels, d, (inv_world * vec4(world_p - vec3(0,0,h), 1.0)).xyz, voxel_count));
+            float gl = length(gx);
+            vec3  n  = gl > 1e-6 ? gx / gl : vec3(0.0);                  // unit world normal (or none)
+            vec3  surface_w  = world_p - sd * n;                        // sd already world-scaled
+            // Reject phantom seeds: at convex edges/corners the signed gradient is unstable and
+            // projects the "surface" point into open air, where JFA then spreads a false surface.
+            // A real surface point reads ~0 unsigned (up to half a baked voxel from abs-before-interp).
+            float sanity = abs(sdf_sample_local(voxels, d, (inv_world * vec4(surface_w, 1.0)).xyz, voxel_count) * inst_scale);
+            if (sanity > 0.75 * max(pc.gdf_voxel, d.voxel_size * inst_scale)) continue;
+            vec3  surface_cp = (surface_w - pc.gdf_origin) / pc.gdf_voxel;
+            uint  key = uint(clamp(abs(sd) / SPLAT_BAND, 0.0, 1.0) * 65534.0);  // smaller = closer
+            atomicMin(SeedU64(pc.seed_addr).d[cell_index], sdf_seed_pack(surface_cp, key));
+        }
+        }
+    }
+}

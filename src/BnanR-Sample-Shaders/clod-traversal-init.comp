@@ -1,0 +1,105 @@
+// Seeds the traversal queue with each visible render-instance's root node
+// (after NVIDIA vk_lod_clusters, Apache 2.0).
+
+#version 460
+#include "clod_shaderio.glsl"
+#include "clod_culling.glsl"
+#include "clod_traversal.glsl"
+
+layout(local_size_x = WG_TRAVERSAL_INIT) in;
+
+layout(scalar, set = 0, binding = BND_FRAME_UBO) uniform FrameUboBlock {
+    FrameUbo view;
+};
+layout(scalar, set = 0, binding = BND_GEOMETRIES_SSBO) readonly buffer GeoSsbo {
+    Geometry geometries[];
+};
+layout(scalar, set = 0, binding = BND_INSTANCES_SSBO) readonly buffer InstSsbo {
+    RenderInstance instances[];
+};
+layout(scalar, set = 0, binding = BND_BUILDING_SSBO) coherent buffer BuildSsbo {
+    SceneBuilding build_rw;
+};
+
+void main() {
+    uint instance_id = gl_GlobalInvocationID.x;
+    bool valid = instance_id < build_rw.num_render_instances;
+
+    RenderInstance inst;
+    Geometry geo;
+    bool visible = false;
+
+    if (valid) {
+        inst    = instances[instance_id];
+        geo     = geometries[inst.geometry_id];
+        visible = frustum_visible(view.view_proj, geo.bbox.low, geo.bbox.high, inst.world_matrix);
+    }
+
+    // NV early-out: if even the penultimate LOD's traversal metric tells us
+    // we DON'T need more detail at this distance, skip enqueuing the root
+    // entirely and emit the geometry's pre-baked low-detail cluster
+    // directly. Without this, far instances whose root inner-node test
+    // fails contribute no clusters → missing geometry.
+    bool traverse_root = valid && visible;
+    bool emit_low_detail = false;
+
+    if (traverse_root) {
+        NodesBuf root_nodes = NodesBuf(geo.nodes_ro_ref);
+        uint root_packed         = root_nodes.d[0].packed;
+        uint child_offset        = node_inner_child_offset(root_packed);
+        uint child_count         = node_inner_child_count(root_packed);
+        uint penultimate_idx     = child_count > 1u ? (child_count - 1u) : 0u;
+
+        Node penultimate         = root_nodes.d[child_offset + penultimate_idx];
+
+        mat4  inst_to_eye  = build_rw.traversal_view_matrix * inst.world_matrix;
+        float uniform_scale = ts_uniform_scale(inst.world_matrix);
+
+        if (!test_for_traversal(inst_to_eye, uniform_scale, penultimate.traversal_metric,
+                                build_rw.error_over_distance_threshold, 0.001))
+        {
+            traverse_root   = false;
+            emit_low_detail = true;
+        }
+    }
+
+    // Emit low-detail clusters directly into the render list.
+    uvec4 ldVote  = subgroupBallot(emit_low_detail);
+    uint  ldCount = subgroupBallotBitCount(ldVote);
+    uint  ldOff   = 0u;
+    if (subgroupElect()) {
+        ldOff = atomicAdd(build_rw.render_cluster_counter, ldCount);
+    }
+    ldOff  = subgroupBroadcastFirst(ldOff);
+    ldOff += subgroupBallotExclusiveBitCount(ldVote);
+    if (emit_low_detail && ldOff < build_rw.max_render_clusters) {
+        ClusterInfo ci;
+        ci.instance_id          = instance_id;
+        // Coarsest LOD has exactly one group with one cluster (importer
+        // invariant), so cluster_idx is always 0.
+        ci.packed_group_and_idx = pack_group_and_idx(geo.low_detail_group_id, 0u);
+        ClusterInfosRW(build_rw.render_cluster_infos).d[ldOff] = ci;
+    }
+
+    // Otherwise, enqueue the root node for hierarchical traversal.
+    uvec4 vote   = subgroupBallot(traverse_root);
+    uint  count  = subgroupBallotBitCount(vote);
+    uint  offset = 0u;
+    if (subgroupElect()) {
+        offset = uint(atomicAdd(build_rw.traversal_task_counter, int(count)));
+    }
+    offset  = subgroupBroadcastFirst(offset);
+    offset += subgroupBallotExclusiveBitCount(vote);
+
+    if (traverse_root && offset < build_rw.max_traversal_infos) {
+        NodesBuf nodes = NodesBuf(geo.nodes_ro_ref);
+        Node root = nodes.d[0];
+
+        TraversalInfo ti;
+        ti.instance_id = instance_id;
+        ti.packed_node = root.packed;
+
+        U64sCohVol q = U64sCohVol(build_rw.traversal_node_infos);
+        q.d[offset] = pack_traversal(ti);
+    }
+}

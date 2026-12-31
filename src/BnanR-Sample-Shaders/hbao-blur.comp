@@ -1,0 +1,47 @@
+// HBAO+ cross-bilateral blur (separable). op=0 horizontal, op=1 vertical.
+// Input + output are RG16F = (AO, viewZ); the depth channel is passed through so
+// the second (vertical) pass can re-weight. The lighting pass samples .r.
+#version 460
+#include "hbao_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_aoz_in;        // (AO, viewZ)
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D u_aoz_out;
+
+// Gaussian * depth-aware weight (NVIDIA Blur_Common CrossBilateralWeight).
+float bilateral_weight(float r, float sample_z, float center_z) {
+    const float blur_sigma = (float(HBAO_KERNEL_RADIUS) + 1.0) * 0.5;
+    const float blur_falloff = 1.0 / (2.0 * blur_sigma * blur_sigma);
+    float dz = (sample_z - center_z) * pc.blur_sharpness;
+    return exp2(-r * r * blur_falloff - dz * dz);
+}
+
+void main() {
+    ivec2 size = imageSize(u_aoz_out);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= size.x || px.y >= size.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * pc.inv_full_res;
+    vec2 delta = (pc.op == 0) ? vec2(pc.inv_full_res.x, 0.0)
+                              : vec2(0.0, pc.inv_full_res.y);
+
+    vec2 center = texture(u_aoz_in, uv).xy;
+    float center_z = center.y;
+
+    float total_ao = center.x;
+    float total_w = 1.0;
+
+    for (int r = 1; r <= HBAO_KERNEL_RADIUS; ++r) {
+        float fr = float(r);
+        vec2 sp = texture(u_aoz_in, uv + fr * delta).xy;
+        vec2 sn = texture(u_aoz_in, uv - fr * delta).xy;
+        float wp = bilateral_weight(fr, sp.y, center_z);
+        float wn = bilateral_weight(fr, sn.y, center_z);
+        total_ao += wp * sp.x + wn * sn.x;
+        total_w += wp + wn;
+    }
+
+    float ao = total_ao / total_w;
+    imageStore(u_aoz_out, px, vec4(ao, center_z, 0.0, 0.0));
+}

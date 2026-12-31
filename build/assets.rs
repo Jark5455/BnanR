@@ -1,10 +1,9 @@
-use std::{env, fs};
+use std::fs;
 use std::path::Path;
 use glob::glob;
 
 pub fn copy_assets() {
-    let build_dir_pth = env::var("OUT_DIR").unwrap();
-    let build_dir = Path::new(&build_dir_pth).parent().unwrap().parent().unwrap();
+    let build_dir = crate::build_dir();
 
     for entry in glob("src/**/*.bpk").expect("glob failed") {
         let path = entry.unwrap();
@@ -22,8 +21,23 @@ pub fn copy_assets() {
             fs::create_dir_all(out_dir).unwrap();
         }
 
-        fs::copy(path, out_path.clone()).unwrap();
+        if is_current(&path, &out_path) {
+            continue;
+        }
 
-        println!("cargo:rerun-if-changed={}", out_path.display());
+        // Copy then rename: running samples mmap the archive, and an in-place overwrite (e.g. from
+        // an IDE's background `cargo check`) truncates it under them (SIGBUS).
+        let tmp_path = out_path.with_extension("bpk.tmp");
+        fs::copy(&path, &tmp_path).unwrap();
+        fs::rename(&tmp_path, &out_path).unwrap();
+    }
+}
+
+// The copy is newer than the source and the same size.
+fn is_current(src: &Path, dst: &Path) -> bool {
+    let (Ok(src), Ok(dst)) = (fs::metadata(src), fs::metadata(dst)) else { return false };
+    match (src.modified(), dst.modified()) {
+        (Ok(s), Ok(d)) => src.len() == dst.len() && d >= s,
+        _ => false,
     }
 }

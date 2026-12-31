@@ -1,0 +1,8 @@
+[package]
+name = "bnan_scene"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cgmath.workspace = true

@@ -1,0 +1,40 @@
+// Single-thread bookkeeping: clamp counters, fill indirect draw args (after
+// NVIDIA vk_lod_clusters, Apache 2.0).
+
+#version 460
+#include "clod_shaderio.glsl"
+
+layout(local_size_x = WG_BUILD_SETUP) in;
+
+layout(push_constant) uniform Push {
+    uint op;
+} push;
+
+layout(scalar, set = 0, binding = BND_BUILDING_SSBO) coherent buffer BuildSsbo {
+    SceneBuilding build_rw;
+};
+layout(scalar, set = 0, binding = BND_READBACK_SSBO) coherent buffer ReadbackSsbo {
+    Readback readback;
+};
+
+void main() {
+    if (push.op == SETUP_TRAVERSAL_RUN) {
+        // traversal_init may have overshot the queue; clamp and prime
+        // the write head to match so newly enqueued items follow.
+        int t = min(build_rw.traversal_task_counter, int(build_rw.max_traversal_infos));
+        build_rw.traversal_task_counter      = t;
+        build_rw.traversal_info_write_counter = uint(t);
+    } else if (push.op == SETUP_DRAW) {
+        uint n_raw = build_rw.render_cluster_counter;
+        uint n     = min(n_raw, build_rw.max_render_clusters);
+        build_rw.indirect_draw.x        = n;
+        build_rw.indirect_draw.y        = 1u;
+        build_rw.indirect_draw.z        = 1u;
+        build_rw.num_rendered_clusters  = n;
+
+        readback.num_render_clusters    = n_raw;
+        readback.num_traversal_tasks    = build_rw.traversal_info_write_counter;
+        readback.num_rendered_clusters  = n;
+        readback.num_streaming_load_requests = build_rw.streaming_load_request_counter;
+    }
+}

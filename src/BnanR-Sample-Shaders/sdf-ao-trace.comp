@@ -1,0 +1,209 @@
+#version 460
+// SDF ambient occlusion trace. Per opaque pixel: reconstruct view position + normal from the
+// depth buffer, lift to world space, then sample the global SDF gdf along the normal
+// (distance-field AO, iq-style). Output RG16F = (AO, viewZ) so the existing cross-bilateral
+// HBAO blur can denoise it unchanged.
+#include "sdf_gdf.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D u_ao_out;
+// Camera-centred GDF clipmaps (R16F volumes, hardware trilinear), finest first. Each level
+// covers clip_dim voxels per axis at twice the previous level's voxel size. Levels are toroidal:
+// absolute cell c lives at texel c mod clip_dim, sampled with REPEAT.
+#define GDF_CLIPMAPS 4
+#define LEVEL_FADE_VOXELS 8.0  // AO blends into the next coarser level over this many voxels
+layout(set = 1, binding = 0) uniform sampler3D u_clip0;
+layout(set = 1, binding = 1) uniform sampler3D u_clip1;
+layout(set = 1, binding = 2) uniform sampler3D u_clip2;
+layout(set = 1, binding = 3) uniform sampler3D u_clip3;
+
+layout(push_constant, scalar) uniform Push {
+    mat4     inv_view;
+    vec2     inv_full_res;
+    vec2     uv_to_view_a;
+    vec2     uv_to_view_b;
+    float    near_plane;
+    uint     clip_dim;
+    vec4     clips[GDF_CLIPMAPS];   // xyz = world min corner, w = voxel size
+} pc;
+
+// Voxels between the sphere of radius `reach` around p (plus 3 voxels of surface bias + trilinear
+// footprint) and the edge of `level`'s window; negative when the sphere does not fit.
+float clip_interior(int level, vec3 p, float reach) {
+    vec3 g = (p - pc.clips[level].xyz) / pc.clips[level].w;
+    float margin = reach / pc.clips[level].w + 3.0;
+    vec3 room = min(g - margin, vec3(float(pc.clip_dim) - 1.0 - margin) - g);
+    return min(room.x, min(room.y, room.z));
+}
+
+// Levels re-centre whenever the camera drifts half a snap step, so a level always covers at least
+// `level_radius` around the camera. Choosing levels and fades by distance to the CAMERA (not to the
+// window, which moves in snap-sized jumps) keeps every transition continuous while moving.
+#define SNAP_VOXELS 16.0   // mirrors SNAP_CELLS in gdf_system.rs
+
+float level_radius(int level) {
+    return (0.5 * float(pc.clip_dim) - SNAP_VOXELS) * pc.clips[level].w;
+}
+
+// Box (per-axis max) distance from the camera that p's taps reach into, plus 3 voxels of surface
+// bias + trilinear footprint.
+float level_need(int level, vec3 p, float reach) {
+    vec3 d = abs(p - pc.inv_view[3].xyz);
+    return max(d.x, max(d.y, d.z)) + reach + 3.0 * pc.clips[level].w;
+}
+
+bool level_usable(int level, vec3 p, float reach) {
+    // The window check only matters while a level update is still in flight.
+    return level_need(level, p, reach) <= level_radius(level) && clip_interior(level, p, reach) >= 0.0;
+}
+
+// Finest usable level for p's taps; -1 if none.
+int clip_level_for(vec3 p, float reach) {
+    for (int l = 0; l < GDF_CLIPMAPS; ++l) {
+        if (level_usable(l, p, reach)) return l;
+    }
+    return -1;
+}
+
+// 0 inside the level, rising to 1 over its last LEVEL_FADE_VOXELS of guaranteed coverage.
+float level_fade(int level, vec3 p, float reach) {
+    float band = LEVEL_FADE_VOXELS * pc.clips[level].w;
+    return clamp((level_need(level, p, reach) - (level_radius(level) - band)) / band, 0.0, 1.0);
+}
+
+float clip_tex(sampler3D tex, int level, vec3 p) {
+    vec3 g = (p - pc.clips[level].xyz) / pc.clips[level].w;
+    if (any(lessThan(g, vec3(0.0))) || any(greaterThan(g, vec3(float(pc.clip_dim) - 1.0)))) return GDF_FAR;
+    return texture(tex, (p / pc.clips[level].w + 0.5) / float(pc.clip_dim)).r;
+}
+
+float clip_sample(int level, vec3 p) {
+    if (level == 0) return clip_tex(u_clip0, 0, p);
+    if (level == 1) return clip_tex(u_clip1, 1, p);
+    if (level == 2) return clip_tex(u_clip2, 2, p);
+    return clip_tex(u_clip3, 3, p);
+}
+
+#define NUM_AO_TAPS  6
+#define AO_MAX_DIST  1.6     // world units; occluders beyond this don't darken
+#define AO_STRENGTH  1.0
+#define AO_POWER     1.0
+#define BACKGROUND_Z 1.0e6
+
+float view_depth(float hw) { return pc.near_plane / max(hw, 1.0e-7); }
+
+vec3 uv_to_view(vec2 uv, float vz) {
+    vec2 ndc = pc.uv_to_view_a * uv + pc.uv_to_view_b;
+    return vec3(ndc * vz, vz);
+}
+
+// Distance-field AO along the surface normal (iq-style), against the UNSIGNED JFA field.
+// At P + N*t an empty half-space reads d == t exactly (the own surface is the nearest), so
+// the own-plane term needs NO tolerance — unlike tilted cones, which see their own plane at
+// d = t*cos(a) and need a noise-prone correction. Any other geometry (wall beside a floor
+// pixel, arch overhead) pulls d below t and the deficit (t - d)/t is the occlusion. Near
+// weights dominate so contact corners darken hardest; the deficit grows smoothly with the
+// lateral distance to the occluder, which is what gives the broad soft gradient.
+float level_ao(int level, vec3 Pw, vec3 Nw) {
+    float voxel = pc.clips[level].w;
+    float bias = voxel;   // absorb field/mesh registration error at the surface
+    float occ = 0.0;
+    float w_sum = 0.0;
+    for (int i = 1; i <= NUM_AO_TAPS; ++i) {
+        float t = AO_MAX_DIST * float(i) / float(NUM_AO_TAPS);
+        float d = clip_sample(level, Pw + Nw * (bias + t));
+        if (d >= GDF_FAR * 0.5) break;      // left the field -> open beyond here
+        float wgt = 1.0 - float(i - 1) / float(NUM_AO_TAPS);
+        wgt *= wgt;   // near taps dominate -> contact darkening, far taps only tint
+        // Half-voxel slack: JFA distances are cell-center quantized and systematically read
+        // slightly low, which would gray down every surface.
+        occ += wgt * clamp((t + bias - d - 0.5 * voxel) / (t + bias), 0.0, 1.0);
+        w_sum += wgt;
+    }
+
+    float ao = 1.0 - (w_sum > 0.0 ? AO_STRENGTH * occ / w_sum : 0.0);
+    return pow(clamp(1.0 - AO_STRENGTH * (1.0 - ao), 0.0, 1.0), AO_POWER);
+}
+
+void main() {
+    ivec2 size = imageSize(u_ao_out);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= size.x || px.y >= size.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * pc.inv_full_res;
+    float hw = texture(u_depth, uv).r;
+
+    // Background (cleared reverse-Z depth = 0) -> fully lit.
+    if (hw <= 1.0e-7) {
+        imageStore(u_ao_out, px, vec4(1.0, BACKGROUND_Z, 0.0, 0.0));
+        return;
+    }
+
+    float vz = view_depth(hw);
+    vec3 Pv = uv_to_view(uv, vz);
+
+    // Depth-aware normal reconstruction (Wicked-Engine style). Naive derivatives break on thin
+    // features (pillar capitals, ornaments, distant columns): one neighbour tap falls off the
+    // silhouette onto the background, the derivative spans the depth gap, and the normal is
+    // garbage -> the own-plane occlusion test below sees a phantom plane -> thin geometry goes
+    // jet black. Take TWO taps per side, extrapolate each side's depth to the centre, and build
+    // each derivative only from the side that actually lies on this surface.
+    vec2 du = vec2(pc.inv_full_res.x, 0.0);
+    vec2 dv = vec2(0.0, pc.inv_full_res.y);
+    float zl  = view_depth(texture(u_depth, uv - du).r);
+    float zl2 = view_depth(texture(u_depth, uv - 2.0 * du).r);
+    float zr  = view_depth(texture(u_depth, uv + du).r);
+    float zr2 = view_depth(texture(u_depth, uv + 2.0 * du).r);
+    float zb  = view_depth(texture(u_depth, uv - dv).r);
+    float zb2 = view_depth(texture(u_depth, uv - 2.0 * dv).r);
+    float zt  = view_depth(texture(u_depth, uv + dv).r);
+    float zt2 = view_depth(texture(u_depth, uv + 2.0 * dv).r);
+
+    vec3 ddx = abs(2.0 * zl - zl2 - vz) < abs(2.0 * zr - zr2 - vz)
+        ? Pv - uv_to_view(uv - du, zl)
+        : uv_to_view(uv + du, zr) - Pv;
+    vec3 ddy = abs(2.0 * zb - zb2 - vz) < abs(2.0 * zt - zt2 - vz)
+        ? Pv - uv_to_view(uv - dv, zb)
+        : uv_to_view(uv + dv, zt) - Pv;
+    vec3 Nv = normalize(cross(ddx, ddy));
+    // The cross-product sign depends on screen-Y / handedness; force the normal to face the
+    // camera. Pv goes camera(origin)->surface, so a front-facing normal has dot(Nv,Pv) < 0.
+    // Without this the cones can point INTO the surface -> sample negative distances -> occ=1
+    // everywhere -> whole scene darkens.
+    if (dot(Nv, Pv) > 0.0) Nv = -Nv;
+
+    // View -> world.
+    vec3 Pw = (pc.inv_view * vec4(Pv, 1.0)).xyz;
+    vec3 Nw = normalize(mat3(pc.inv_view) * Nv);
+
+#define SDF_AO_DEBUG 0
+#if SDF_AO_DEBUG
+    {
+        // FIELD ERROR PROBE: sample 0.5m along the normal. On any flat open surface the nearest
+        // surface is the surface itself -> d should read exactly 0.5 -> g = 1 (white). Blotches
+        // here = error in the FIELD (splat/JFA/registration), independent of any AO math.
+        int dl = clip_level_for(Pw, 0.5);
+        float dp = dl < 0 ? GDF_FAR : clip_sample(dl, Pw + Nw * 0.5);
+        float g = dp >= GDF_FAR * 0.5 ? 1.0 : clamp(dp / 0.5, 0.0, 1.0);
+        imageStore(u_ao_out, px, vec4(g, vz, 0.0, 0.0));
+        return;
+    }
+#endif
+
+    // One level per pixel (the finest whose guaranteed coverage holds every tap) so the taps of a
+    // pixel stay consistent; near the end of that coverage, fade into the next coarser level.
+    int level = clip_level_for(Pw, AO_MAX_DIST);
+    if (level < 0) {
+        imageStore(u_ao_out, px, vec4(1.0, vz, 0.0, 0.0));
+        return;
+    }
+    float ao = level_ao(level, Pw, Nw);
+    float fade = level_fade(level, Pw, AO_MAX_DIST);
+    if (fade > 0.0 && level + 1 < GDF_CLIPMAPS && level_usable(level + 1, Pw, AO_MAX_DIST)) {
+        ao = mix(ao, level_ao(level + 1, Pw, Nw), fade);
+    }
+
+    imageStore(u_ao_out, px, vec4(ao, vz, 0.0, 0.0));
+}

@@ -23,11 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install cargo-vcpkg from crates.io
-        uses: baptiste0928/cargo-install@v3
-        with:
-          crate: cargo-vcpkg
-
       - name: Install build tools (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y build-essential
@@ -35,17 +30,6 @@ jobs:
       - name: Setup build tools (Windows)
         if: matrix.os == 'windows-latest'
         uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Build vcpkg dependencies
-        run: cargo vcpkg build
-
-      - name: Set VCPKG_ROOT
-        shell: bash
-        run: echo "VCPKG_ROOT=${{ github.workspace }}/target/vcpkg/" >> $GITHUB_ENV
-
-      - name: Print vcpkg failure logs
-        if: failure()
-        run: find target/vcpkg/buildtrees -name "*.log" -print0 | xargs -0 cat
 
       - name: Build
         run: cargo build --verbose

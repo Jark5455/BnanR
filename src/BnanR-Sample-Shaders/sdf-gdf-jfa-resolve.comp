@@ -1,0 +1,39 @@
+#version 460
+// Jump-flood resolve: convert the final nearest-seed buffer into world-space distances and fold
+// them back into the gdf. Each cell's unsigned distance to its nearest surface cell is
+// min-combined with the splatted value, so inside-volume cells keep their accurate (negative)
+// signed distance while empty cells gain a smooth positive distance ramp. This is what makes the
+// cone trace produce *soft* AO instead of a binary in/out mask.
+#extension GL_EXT_shader_atomic_int64 : require
+#include "sdf_gdf.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t gdf_addr;
+    uint64_t seed_addr;
+    uvec3    dims;
+    uint     total_cells;
+    float    gdf_voxel;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.total_cells) return;
+
+    uint64_t s = SeedU64(pc.seed_addr).d[i];
+    if (!sdf_seed_valid(s)) return;
+
+    uvec3 cell;
+    cell.x = i % pc.dims.x;
+    cell.y = (i / pc.dims.x) % pc.dims.y;
+    cell.z = i / (pc.dims.x * pc.dims.y);
+
+    // Exact distance to the stored sub-voxel surface point (not the cell lattice) -> smooth field.
+    float d = length(vec3(cell) - sdf_seed_unpack_pos(s)) * pc.gdf_voxel;
+
+    // sdf_float_flip is monotonic, so uint min == min of the underlying signed distance: a
+    // negative (inside) splatted value wins over this positive JFA distance.
+    GdfU32 gdf = GdfU32(pc.gdf_addr);
+    gdf.d[i] = min(gdf.d[i], sdf_float_flip(d));
+}

@@ -1,0 +1,18 @@
+[package]
+name = "bnan_render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bnan_foundation.workspace = true
+bnan_platform.workspace = true
+bnan_resource.workspace = true
+anyhow.workspace = true
+cgmath.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+time.workspace = true
+vk-mem.workspace = true
+
+[dev-dependencies]
+ash.workspace = true

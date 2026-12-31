@@ -1,0 +1,103 @@
+// Visibility-buffer mesh shader: one workgroup rasters one OPAQUE candidate
+// cluster into the 64-bit vis buffer. Transparent clusters are skipped (drawn in
+// the forward transparent pass). Emits only clip position + uv (for alpha test) +
+// per-primitive (cluster_index, gl_PrimitiveID) — no shading attributes.
+
+#version 460
+#extension GL_EXT_mesh_shader : require
+#include "clod_shaderio.glsl"
+
+layout(local_size_x = WG_MESH) in;
+layout(triangles, max_vertices = CLUSTER_VERTEX_LIMIT,
+                   max_primitives = CLUSTER_TRI_LIMIT) out;
+
+layout(location = 0) out OutBlock {
+    flat uint instance_id;
+    vec2      uv;
+} v_out[];
+
+// Per-primitive: which candidate-cluster-list entry this triangle came from (the
+// vis-cull MARK stage reads it back to flag the cluster visible) + the local
+// triangle index. gl_PrimitiveID is avoided — it pulls in the Geometry SPIR-V
+// capability, which this device's feature set doesn't enable.
+layout(location = 2) perprimitiveEXT out PrimBlock {
+    flat uint cluster_index;
+    flat uint tri;
+} p_out[];
+
+layout(scalar, set = 0, binding = BND_FRAME_UBO) uniform FrameUboBlock {
+    FrameUbo view;
+};
+layout(scalar, set = 0, binding = BND_GEOMETRIES_SSBO) readonly buffer GeoSsbo {
+    Geometry geometries[];
+};
+layout(scalar, set = 0, binding = BND_INSTANCES_SSBO) readonly buffer InstSsbo {
+    RenderInstance instances[];
+};
+layout(scalar, set = 0, binding = BND_BUILDING_SSBO) readonly buffer BuildSsbo {
+    SceneBuilding build_rw;
+};
+
+void main() {
+    uint count = build_rw.num_rendered_clusters;
+    uint wg = gl_WorkGroupID.x;
+    bool valid = wg < count;
+    uint clamp_wg = (count > 0u) ? min(wg, count - 1u) : 0u;
+
+    ClusterInfo ci = ClusterInfosRW(build_rw.render_cluster_infos).d[clamp_wg];
+
+    RenderInstance inst = instances[ci.instance_id];
+    Geometry       geo  = geometries[inst.geometry_id];
+
+    // Opaque-only pass: transparent clusters render in the forward transparent pass.
+    bool opaque = inst.transparent == 0u;
+
+    uint group_index = cluster_info_group(ci.packed_group_and_idx);
+    uint cluster_idx = cluster_info_idx(ci.packed_group_and_idx);
+
+    uint64_t group_addr   = ClusterAddrsBuf(geo.streaming_group_addresses_rw_ref).d[group_index];
+    uint64_t cluster_addr = group_addr + uint64_t(GROUP_HEADER_SIZE + cluster_idx * CLUSTER_HEADER_SIZE);
+    Cluster  cluster      = ClusterHeader(cluster_addr).d;
+
+    uint vc = (valid && opaque) ? uint(cluster.vertex_count)   : 0u;
+    uint tc = (valid && opaque) ? uint(cluster.triangle_count) : 0u;
+    vc = min(vc, uint(CLUSTER_VERTEX_LIMIT));
+    tc = min(tc, uint(CLUSTER_TRI_LIMIT));
+
+    SetMeshOutputsEXT(vc, tc);
+    if (!valid || !opaque || tc == 0u) return;
+
+    // Per-cluster vertex block: [pos vec3 * vc][normal vec3 * vc][uv vec2 * vc].
+    uint64_t pos_addr = cluster_addr + uint64_t(cluster.vertices);
+    uint64_t nrm_addr = pos_addr + uint64_t(vc * 12u);
+    uint64_t uv_addr  = nrm_addr + uint64_t(vc * 12u);
+    F32sRO   pos_buf  = F32sRO(pos_addr);
+    F32sRO   uv_buf   = F32sRO(uv_addr);
+
+    uint64_t idx_addr = cluster_addr + uint64_t(cluster.indices);
+    U8sRO    idx_buf  = U8sRO(idx_addr);
+
+    for (uint v = gl_LocalInvocationID.x; v < vc; v += WG_MESH) {
+        vec3 op = vec3(pos_buf.d[v * 3u + 0u],
+                       pos_buf.d[v * 3u + 1u],
+                       pos_buf.d[v * 3u + 2u]);
+        vec2 tt = vec2(uv_buf.d[v * 2u + 0u],
+                       uv_buf.d[v * 2u + 1u]);
+
+        vec4 wpos = inst.world_matrix * vec4(op, 1.0);
+        gl_MeshVerticesEXT[v].gl_Position = view.view_proj * wpos;
+        v_out[v].instance_id = ci.instance_id;
+        v_out[v].uv          = tt;
+    }
+
+    for (uint t = gl_LocalInvocationID.x; t < tc; t += WG_MESH) {
+        uint base = t * 3u;
+        gl_PrimitiveTriangleIndicesEXT[t] = uvec3(
+            uint(idx_buf.d[base + 0u]),
+            uint(idx_buf.d[base + 1u]),
+            uint(idx_buf.d[base + 2u])
+        );
+        p_out[t].cluster_index = wg;
+        p_out[t].tri = t;
+    }
+}

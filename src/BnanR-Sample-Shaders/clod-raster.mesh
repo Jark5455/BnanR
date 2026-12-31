@@ -1,0 +1,119 @@
+// Mesh shader: one workgroup renders one cluster from the traversal output
+// (after NVIDIA vk_lod_clusters, Apache 2.0). Cluster GPU address is resolved at
+// fetch time from geometry.streaming_group_addresses[group_index], so groups can
+// move/evict without re-baking an address table.
+
+#version 460
+#extension GL_EXT_mesh_shader : require
+#include "clod_shaderio.glsl"
+
+layout(local_size_x = WG_MESH) in;
+layout(triangles, max_vertices = CLUSTER_VERTEX_LIMIT,
+                   max_primitives = CLUSTER_TRI_LIMIT) out;
+
+layout(location = 0) out OutBlock {
+    flat uint instance_id;
+    vec3      world_pos;
+    vec3      normal;
+    vec2      uv;
+} v_out[];
+
+layout(scalar, set = 0, binding = BND_FRAME_UBO) uniform FrameUboBlock {
+    FrameUbo view;
+};
+layout(scalar, set = 0, binding = BND_GEOMETRIES_SSBO) readonly buffer GeoSsbo {
+    Geometry geometries[];
+};
+layout(scalar, set = 0, binding = BND_INSTANCES_SSBO) readonly buffer InstSsbo {
+    RenderInstance instances[];
+};
+layout(scalar, set = 0, binding = BND_BUILDING_SSBO) readonly buffer BuildSsbo {
+    SceneBuilding build_rw;
+};
+
+// Shading source: mode 0 = lighting (visibility-culled opaque, indirected through
+// visible_cluster_infos); mode 1 = transparent (candidate list, opaque skipped).
+layout(push_constant) uniform Push {
+    uint mode;
+} push;
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint count = (push.mode == 0u) ? build_rw.visible_cluster_counter
+                                   : build_rw.num_rendered_clusters;
+    count = min(count, build_rw.max_render_clusters);
+    bool valid = wg < count;
+    uint clamp_wg = (count > 0u) ? min(wg, count - 1u) : 0u;
+
+    // mode 0: visible_list[wg] -> candidate index; mode 1: candidate index = wg.
+    uint cand = (push.mode == 0u)
+        ? U32sRW(build_rw.visible_cluster_infos).d[clamp_wg]
+        : clamp_wg;
+
+    ClusterInfo ci = ClusterInfosRW(build_rw.render_cluster_infos).d[cand];
+
+    RenderInstance inst = instances[ci.instance_id];
+    Geometry       geo  = geometries[inst.geometry_id];
+
+    // mode 0 visible_list is opaque-only (vis pass filtered); mode 1 keeps only
+    // transparent clusters.
+    bool want = (push.mode == 0u) ? (inst.transparent == 0u) : (inst.transparent != 0u);
+
+    uint group_index = cluster_info_group(ci.packed_group_and_idx);
+    uint cluster_idx = cluster_info_idx(ci.packed_group_and_idx);
+
+    uint64_t group_addr   = ClusterAddrsBuf(geo.streaming_group_addresses_rw_ref).d[group_index];
+    uint64_t cluster_addr = group_addr + uint64_t(GROUP_HEADER_SIZE + cluster_idx * CLUSTER_HEADER_SIZE);
+    Cluster  cluster      = ClusterHeader(cluster_addr).d;
+
+    uint vc = (valid && want) ? uint(cluster.vertex_count)   : 0u;
+    uint tc = (valid && want) ? uint(cluster.triangle_count) : 0u;
+    vc = min(vc, uint(CLUSTER_VERTEX_LIMIT));
+    tc = min(tc, uint(CLUSTER_TRI_LIMIT));
+
+    SetMeshOutputsEXT(vc, tc);
+    if (!valid || !want || tc == 0u) return;
+
+    // Per-cluster vertex block: [pos vec3 * vc][normal vec3 * vc][uv vec2 * vc].
+    uint64_t pos_addr = cluster_addr + uint64_t(cluster.vertices);
+    uint64_t nrm_addr = pos_addr + uint64_t(vc * 12u);
+    uint64_t uv_addr  = nrm_addr + uint64_t(vc * 12u);
+    F32sRO   pos_buf  = F32sRO(pos_addr);
+    F32sRO   nrm_buf  = F32sRO(nrm_addr);
+    F32sRO   uv_buf   = F32sRO(uv_addr);
+
+    uint64_t idx_addr = cluster_addr + uint64_t(cluster.indices);
+    U8sRO    idx_buf  = U8sRO(idx_addr);
+
+    // Each lane handles a stride of vertices/triangles.
+    for (uint v = gl_LocalInvocationID.x; v < vc; v += WG_MESH) {
+        vec3 op = vec3(pos_buf.d[v * 3u + 0u],
+                       pos_buf.d[v * 3u + 1u],
+                       pos_buf.d[v * 3u + 2u]);
+        vec3 nn = vec3(nrm_buf.d[v * 3u + 0u],
+                       nrm_buf.d[v * 3u + 1u],
+                       nrm_buf.d[v * 3u + 2u]);
+        vec2 tt = vec2(uv_buf.d[v * 2u + 0u],
+                       uv_buf.d[v * 2u + 1u]);
+
+        vec4 wpos = inst.world_matrix * vec4(op, 1.0);
+
+        // Coplanar decal z-fight is handled by slope-scaled pipeline depth bias
+        // (transparent pipeline), not a world/clip nudge here — a fixed nudge
+        // either flickers (too small) or shows through walls (too large).
+        gl_MeshVerticesEXT[v].gl_Position = view.view_proj * wpos;
+        v_out[v].instance_id = ci.instance_id;
+        v_out[v].world_pos   = wpos.xyz;
+        v_out[v].normal      = mat3(inst.world_matrix) * nn;
+        v_out[v].uv          = tt;
+    }
+
+    for (uint t = gl_LocalInvocationID.x; t < tc; t += WG_MESH) {
+        uint base = t * 3u;
+        gl_PrimitiveTriangleIndicesEXT[t] = uvec3(
+            uint(idx_buf.d[base + 0u]),
+            uint(idx_buf.d[base + 1u]),
+            uint(idx_buf.d[base + 2u])
+        );
+    }
+}
